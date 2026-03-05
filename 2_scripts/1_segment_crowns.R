@@ -1,6 +1,7 @@
 # 04/03/2026 - AP
 # Goal: Read the tif from Maia and segment into individual crown 
 # Output: the list of the shapefiles of the crowns. 
+# --> To be given to Hendrik to redo the field inventory and matching with the classified trees (as healthy or not healthy) 
 
 # 0 - libraries ####
 library(dplyr)
@@ -9,117 +10,145 @@ library(lidR)
 library(raster)
 library(sf)
 library(terra)
+library(parallel)
 
 # 1 - Read the tif ####
 # path of the maia output
 dir1 = "../../multispectral/4_orthomosaic/"
 tif_path = "../../multispectral/4_orthomosaic/20250712DalbySoederskog.tif"
 
-# read the raster 
-tif1 = raster::raster(tif_path)
+# Utils ####
+## Function 1 ####
+mini_funk = function(trees){
+  # Function that gives from a list of segmented trees 
+  # as raster the list of the polygons 
+  list_unique = unique(trees$green[])
+  lapply(list_unique, function(tid, trees){
+    ifel(trees == tid, tid, NA) %>%
+      terra::as.polygons() %>%
+      st_as_sf()
+  }, trees) %>% bind_rows()
+}
 
-# segment into crowns using lidR
-ttops <- locate_trees(tif1, lmf(ws = 5))
+## Function 2 ####
+trees_wrap = function(raster0, WS){
+  inputs = fread("2_scripts/1.2_inputs_segmentation.txt")
+  MAX_CR = inputs$MAX_CR[1]
+  TH_CR = inputs$TH_CR[1]
+  
+  # Use the lidR implemented algorithms to detect the tree tops with a moving window of size WS
+  ttops = locate_trees(raster0, algorithm = lmf(ws = WS))
+  
+  # Use the dalponte lidR-implemented watershed algorithm to detect the entire tree crown 
+  trees = dalponte2016(chm = raster0, treetops = ttops, max_cr = MAX_CR, th_cr = TH_CR)()
+  
+  # reformat the segmented trees to a list of crown sf
+  cm = mini_funk(trees) %>% 
+    mutate(area = st_area(geometry)) %>% st_concave_hull(ratio = 1) %>% st_cast("MULTILINESTRING")
+  
+  # return
+  list(ttops = ttops, trees = trees, cm = cm, ws = WS)
+}
 
-plot(tif1[,1:3], col = height.colors(50))
-plot(sf::st_geometry(ttops), add = TRUE, pch = 3)
-
-# 1 ------------
-library(terra)
-library(lidR)
-library(sf)
-library(RcppCWB)  # For efficient local maxima
-library(parallel)
-library(doParallel)
 
 # Function for Individual Tree Crown (ITC) segmentation from orthomosaic
-segment_crowns_from_tif <- function(tif_path, output_shp = "tree_crowns.shp", 
-                                    green_band_idx = 3, min_crown_area = 0.5, 
-                                    buffer_dist = 2.0, ncores = detectCores() - 1) {
+screening <- function(
+    tif_path, 
+    output_shp = "tree_crowns.shp",
+    min_crown_area = 0.5, 
+    buffer_dist = 2.0) {
   
+  # 1 - Read the total drone flight area ####
   cat("Loading 9-band orthomosaic...\n")
-  ortho <- rast(tif_path)
-  if (nlyr(ortho) != 10){ stop("Expected 10-band TIFF")}
+  ortho0 <- rast(tif_path)
   
-  # Auto-detect green band (highest NDVI-like signal for vegetation)
-  if (is.null(green_band_idx)) {
-    cat("Auto-detecting green band...\n")
-    # Compute simple NDVI proxies for band pairs to find vegetation signal
-    ndvi_proxy <- function(r, nir) {
-      (nir - r) / (nir + r + 1e-6)
-    }
-    # Assume NIR in bands 4-7, test common RGB+NIR configs
-    proxies <- sapply(1:3, function(red) sapply(4:7, function(nir) 
-      global(ndvi_proxy(ortho[[red]], ortho[[nir]]), fun = "mean", na.rm = TRUE)))
-    
-    green_band_idx <- which.max(sapply(1:3, function(g) 
-      mean(c(global(ndvi_proxy(ortho[[g]], ortho[[4]]), 
-                    global(ndvi_proxy(ortho[[g]], ortho[[5]]))), na.rm = TRUE)))
-      cat(sprintf("Detected green band: %d (NDVI proxy = %.3f)\n", 
-                  green_band_idx, max(proxies)))
-  }
+  # Create a subset in the middle of the area with a radius of 25 meters to visualize the results
+  bbox = st_bbox(ortho0)
   
-  green <- ortho[[green_band_idx]]
+  subset = st_point(x = c((bbox[1] + bbox[3])/2, (bbox[2] + bbox[4])/2)) %>% st_buffer(25)
+  ortho <- crop(ortho0, subset)
+  
+  plot(ortho)
+  plotRGB(ortho)
+  
+  # 2 - Rename and identify the bands   ####
+  ids = fread("2_scripts/1.1_bands_id")
+  
+  ## Green ##
+  green <- ortho[[ids$id[ids$Band_name == "green"]]]
   names(green) <- "green"
+  
+  ## Red ##
+  red <- ortho[[ids$id[ids$Band_name == "red"]]]
+  names(red) <- "red"
+  
+  ## blue ##
+  blue = ortho[[ids$id[ids$Band_name == "blue"]]]
+  names(blue) = "blue"
+  
+  ## NIR ##
+  NIR <- ortho[[ids$id[ids$Band_name == "NIR1"]]]
+  names(NIR) <- "NIR1"
+  
+  ## NDVI ##
+  NDVI = (NIR-red) / (NIR + red)
+  names(NDVI ) = "green"
+  plot(NDVI)
+  # tranform sto be used as Z value equivalent
+  NDVI_norm = NDVI * 35
+  
+  ## GLI ##
+  GLI = ((green - red) + (green - blue))/((green + red) + (green + blue))
+  plot(GLI)
+  # tranform sto be used as Z value equivalent
+  GLI_norm = GLI * 45
   
   cat("Detecting tree tops (local maxima)...\n")
   
-  # Efficient local maxima detection with parallel processing
-  cl <- makeCluster(ncores)
-  registerDoParallel(cl)
+  # 3 - Tree top detection ####
+  # Tune the parameters: 
+  ## 3.1 - Use the green band to segment ####
+  seg_green_ws5 = trees_wrap(green, WS = 5)
+  seg_green_ws10 = trees_wrap(green, WS = 10)
+  seg_green_ws15 = trees_wrap(green, WS = 15)
+  seg_green_ws20 = trees_wrap(green, WS = 20)
+  seg_green_ws25 = trees_wrap(green, WS = 25)
   
-  # Window-based local maxima (3x3 for 6cm res = ~18cm search radius)
-  tree_tops <- foreach(px_window = c(3,5), .combine = rbind, .packages = c("terra")) %dopar% {
-    focal(green, w = matrix(1, px_window, px_window), fun = "max", na.rm = TRUE, pad = TRUE)
-  }
+  ## 3.2 - Use the NDVI band to segment ####
+  seg_ndvi_ws5 = trees_wrap(NDVI, WS = 5)
+  seg_ndvi_ws10 = trees_wrap(NDVI_norm, WS = 10)
+  seg_ndvi_ws15 = trees_wrap(NDVI_norm, WS = 15)
+  seg_ndvi_ws20 = trees_wrap(NDVI_norm, WS = 20)
+  seg_ndvi_ws25 = trees_wrap(NDVI_norm, WS = 25)
   
-  # Find strict local maxima (pixel > all 8 neighbors)
-  is_max <- green > focal(green, w = matrix(1,3,3), fun = "max", na.rm = TRUE, pad = TRUE)
-  tree_tops <- terra::as.points(green[is_max], na.rm = TRUE)
-  tree_tops$z <- 1  # Seed value for watershed
+  ## 3.3 - Use the GLI band to segment ####
+  seg_gli_ws5 = trees_wrap(GLI_norm, WS = 5)
+  seg_gli_ws10 = trees_wrap(GLI_norm, WS = 10)
+  seg_gli_ws15 = trees_wrap(GLI_norm, WS = 15)
+  seg_gli_ws20 = trees_wrap(GLI_norm, WS = 20)
+  seg_gli_ws25 = trees_wrap(GLI_norm, WS = 25)
   
-  stopCluster(cl)
+  # 4 - Vizualize and compare ####
+  par(mfrow = c(3, 5))
+  # green 
+  plot(green); plot(seg_green_ws5$cm, add = T, col = "white")
+  plot(green); plot(seg_green_ws10$cm, add = T, col = "white")
+  plot(green); plot(seg_green_ws15$cm, add = T, col = "white")
+  plot(green); plot(seg_green_ws20$cm, add = T, col = "white")
+  plot(green); plot(seg_green_ws25$cm, add = T, col = "white")
+
+  # NDVI 
+  plot(NDVI); plot(seg_ndvi_ws5$cm, add = T, col = "white")
+  plot(NDVI); plot(seg_ndvi_ws10$cm, add = T, col = "white")
+  plot(NDVI); plot(seg_ndvi_ws15$cm, add = T, col = "white")
+  plot(NDVI); plot(seg_ndvi_ws20$cm, add = T, col = "white")
+  plot(NDVI); plot(seg_ndvi_ws25$cm, add = T, col = "white")
   
-  cat(sprintf("Found %d tree top candidates\n", nrow(tree_tops)))
+  # GLI 
+  plot(GLI); plot(seg_gli_ws5$cm, add = T, col = "white")
+  plot(GLI); plot(seg_gli_ws10$cm, add = T, col = "white")
+  plot(GLI); plot(seg_gli_ws15$cm, add = T, col = "white")
+  plot(GLI); plot(seg_gli_ws20$cm, add = T, col = "white")
+  plot(GLI); plot(seg_gli_ws25$cm, add = T, col = "white")
   
-  # Filter small/spurious tops by local green intensity
-  green_vals <- terra::extract(green, tree_tops, method = "simple")[,2]
-  tree_tops <- tree_tops[green_vals > quantile(green_vals, 0.75, na.rm = TRUE), ]
-  cat(sprintf("Filtered to %d high-confidence tree tops\n", nrow(tree_tops)))
-  
-  # Convert to raster seeds for watershed (with buffer to avoid edge effects)
-  seeds <- rasterize(tree_tops, green, field = "z")
-  
-  # Watershed segmentation using green band intensity
-  cat("Running watershed segmentation...\n")
-  crowns_rast <- terra::watershed(green * -1, seeds, mask = TRUE)  # Invert for distance
-  
-  # Remove small crowns (min 0.5m² at 6cm res = ~1400 pixels)
-  crown_areas <- freq(crowns_rast)
-  valid_crowns <- crown_areas$value[crown_areas$count > min_crown_area / (0.06^2)]
-  crowns_mask <- classify(crowns_rast, cbind(setdiff(1:maxval(crowns_rast), valid_crowns), NA))
-  crowns_rast <- mask(crowns_rast, crowns_mask)
-  
-  # Vectorize to polygons + smooth boundaries
-  cat("Vectorizing crowns...\n")
-  crowns_poly <- as.polygons(crowns_rast, dissolve = TRUE)
-  
-  # Buffer/smooth for realistic crown shapes (2m outward then 1m inward)
-  crowns_sf <- st_as_sf(crowns_poly) %>%
-    st_buffer(dist = buffer_dist) %>%
-    st_buffer(dist = -buffer_dist * 0.5) %>%
-    st_intersection(st_as_sfc(green))  # Clip to image bounds
-  
-  # Add crown ID and area
-  crowns_sf$Crown_ID <- 1:nrow(crowns_sf)
-  crowns_sf$Crown_Area_m2 <- st_area(crowns_sf) / 10000  # Convert to m²
-  
-  # Write shapefile
-  st_write(crowns_sf, output_shp, delete_dsn = TRUE, quiet = TRUE)
-  
-  cat(sprintf("Saved %d tree crowns to %s\n", nrow(crowns_sf), output_shp))
-  return(crowns_sf)
 }
-}
-# Usage
-# crowns <- segment_crowns_from_tif("your_orthomosaic.tif", green_band_idx = 2)  # Specify if known
